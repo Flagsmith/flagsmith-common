@@ -25,6 +25,23 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "saas_mode: run the test in SaaS mode (auto-uses the `saas_mode` fixture)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "enterprise_mode: run the test in Enterprise mode"
+        " (auto-uses the `enterprise_mode` fixture)",
+    )
+    config.addinivalue_line(
+        "markers",
+        "task_processor_mode: run the test with TASK_PROCESSOR_MODE enabled"
+        " (auto-uses the `task_processor_mode` fixture)",
+    )
+
+
 def assert_metric_impl() -> Generator[AssertMetricFixture, None, None]:
     import prometheus_client
 
