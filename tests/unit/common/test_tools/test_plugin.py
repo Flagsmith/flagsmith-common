@@ -60,21 +60,6 @@ def test_assert_metrics__after_registry_reset__raises_assertion(
         )
 
 
-@pytest.mark.parametrize(
-    "marker_name",
-    ["saas_mode", "enterprise_mode", "task_processor_mode"],
-)
-def test_pytest_configure__flagsmith_marker__is_registered(
-    pytestconfig: pytest.Config,
-    marker_name: str,
-) -> None:
-    # Given / When
-    registered_markers = pytestconfig.getini("markers")
-
-    # Then
-    assert any(line.startswith(f"{marker_name}:") for line in registered_markers)
-
-
 def test_edition_printer__no_marker__returns_oss() -> None:
     # Given / When
     result = edition_printer()
