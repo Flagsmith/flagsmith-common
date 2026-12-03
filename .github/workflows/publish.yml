@@ -9,9 +9,15 @@ env:
   tag_name: ${{ github.event.release.tag_name || github.ref_name }}
   artifact-name: flagsmith-common-${{ github.event.release.tag_name || github.ref_name }}
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
+    permissions:
+      contents: write # for softprops/action-gh-release to upload dist/* to the release
 
     steps:
       - uses: actions/checkout@v6
