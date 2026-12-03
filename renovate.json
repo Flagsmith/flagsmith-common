@@ -1,11 +1,4 @@
 {
     "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-    "extends": [
-        "security:only-security-updates",
-        ":semanticCommitScopeDisabled"
-    ],
-    "ignorePresets": [
-        ":semanticPrefixFixDepsChoreOthers"
-    ],
-    "semanticCommitType": "deps"
+    "extends": ["github>Flagsmith/renovate-config:security-only"]
 }
