@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import structlog
 from gunicorn.config import Config  # type: ignore[import-untyped]
+from gunicorn.http.wsgi import Response  # type: ignore[import-untyped]
 from pytest_mock import MockerFixture
 
 from common.core.logging import setup_logging
@@ -63,6 +64,33 @@ def test_gunicorn_prometheus_gunicorn_logger__access_logged__expected_metrics(
         name="flagsmith_http_server_response_size_bytes_sum",
         value=42.0,
         labels={"method": "GET", "route": "/health", "response_status": "200"},
+    )
+
+
+def test_gunicorn_prometheus_gunicorn_logger__request_rejected_by_gunicorn__expected_metrics(
+    mocker: MockerFixture,
+    assert_metric: AssertMetricFixture,
+) -> None:
+    # Given
+    config = Config()
+    logger = PrometheusGunicornLogger(config)
+
+    response = Response(mocker.Mock(), mocker.Mock(), config)
+    response.status = "400 Bad Request"
+
+    # When
+    logger.access(
+        response,
+        mocker.Mock(),
+        {"REQUEST_METHOD": "POST"},
+        timedelta(milliseconds=1),
+    )
+
+    # Then
+    assert_metric(
+        name="flagsmith_http_server_requests_total",
+        value=1.0,
+        labels={"method": "POST", "route": "", "response_status": "400"},
     )
 
 
