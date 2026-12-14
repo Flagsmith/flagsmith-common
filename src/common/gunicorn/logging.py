@@ -14,6 +14,14 @@ from common.gunicorn import metrics
 from common.gunicorn.utils import get_extra
 
 
+def _get_status_code(resp: Response) -> int:
+    # `resp.status_code` is only set for requests that reach the application.
+    status: str | bytes = resp.status
+    if isinstance(status, bytes):
+        status = status.decode()
+    return int(status.split(None, 1)[0])
+
+
 class PrometheusGunicornLogger(StatsdGunicornLogger):  # type: ignore[misc]
     """Gunicorn logger that records Prometheus metrics on each access log entry."""
 
@@ -34,7 +42,7 @@ class PrometheusGunicornLogger(StatsdGunicornLogger):  # type: ignore[misc]
             # The Django route is set by `RequestContextMiddleware`.
             "route": get_extra(environ=environ, key="route") or "",
             "method": environ.get("REQUEST_METHOD") or "",
-            "response_status": resp.status_code,
+            "response_status": _get_status_code(resp),
         }
         metrics.flagsmith_http_server_request_duration_seconds.labels(**labels).observe(
             duration_seconds
