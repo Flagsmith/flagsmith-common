@@ -1,10 +1,11 @@
 import logging
 import traceback
 import typing
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
-from datetime import timedelta
+from datetime import datetime, timedelta
 from importlib.metadata import version
+from threading import Thread
 
 from django.conf import settings
 from django.db import close_old_connections, connections
@@ -25,12 +26,17 @@ from task_processor.models import (
 )
 from task_processor.task_registry import TaskType, get_task
 
+if typing.TYPE_CHECKING:
+    from django.db.models import QuerySet
+
 T = typing.TypeVar("T", bound=AbstractBaseTask)
 AnyTaskRun = TaskRun | RecurringTaskRun
 
 logger = logging.getLogger(__name__)
 
 UNREGISTERED_RECURRING_TASK_GRACE_PERIOD = timedelta(minutes=30)
+# Shorter than the one minute grace period of the SQL reapers.
+LOCK_HEARTBEAT_INTERVAL = timedelta(seconds=30)
 
 
 def run_tasks(database: str, num_tasks: int = 1) -> list[TaskRun]:
@@ -51,8 +57,21 @@ def run_tasks(database: str, num_tasks: int = 1) -> list[TaskRun]:
         logger.debug(f"Running task id={task.pk} from database '{database}'")
 
         claimed_at = task.locked_at
-        task, task_run = _run_task(task)
+        task, task_run, running_future = _run_task(task)
         assert isinstance(task_run, TaskRun)
+        task_runs.append(task_run)
+        if running_future is not None:
+            # The timed-out callable is still running: keep the task locked and
+            # record the failure only once it stops, so it never runs twice at once.
+            _hold_lock_until_done(
+                running_future,
+                task,
+                task_run,
+                database,
+                Task.objects.using(database).filter(pk=task.pk),
+                claimed_at,
+            )
+            continue
 
         # task.run() may have idled the DB connection past the server's
         # session timeout; drop stale connections so the writes below open
@@ -70,7 +89,6 @@ def run_tasks(database: str, num_tasks: int = 1) -> list[TaskRun]:
             scheduled_for=task.scheduled_for,
         )
         task_run.save(using=database)
-        task_runs.append(task_run)
 
     if task_runs:
         logger.debug(
@@ -103,6 +121,7 @@ def run_recurring_task(database: str) -> RecurringTaskRun | None:
         return None
 
     task_run: RecurringTaskRun | None = None
+    claimed_at = task.locked_at
     if task.should_execute:
         # Persist the task run before execution so that, if the worker is
         # killed mid-task, we still have a row we can later mark as timed
@@ -110,8 +129,18 @@ def run_recurring_task(database: str) -> RecurringTaskRun | None:
         # `get_recurringtasks_to_process`.
         task_run = RecurringTaskRun(started_at=timezone.now(), task=task)
         task_run.save(using=database)
-        task, run = _run_task(task, task_run=task_run)
+        task, run, running_future = _run_task(task, task_run=task_run)
         assert run is task_run
+        if running_future is not None:
+            _hold_lock_until_done(
+                running_future,
+                task,
+                task_run,
+                database,
+                RecurringTask.objects.using(database).filter(pk=task.pk),
+                claimed_at,
+            )
+            return task_run
         # task.run() may have idled the DB connection past the server's
         # session timeout; drop stale connections so the saves below open
         # a fresh one. See Sentry FLAGSMITH-API-5EM.
@@ -137,10 +166,65 @@ def run_recurring_task(database: str) -> RecurringTaskRun | None:
     return None
 
 
+def _hold_lock_until_done(
+    future: "Future[None]",
+    task: Task | RecurringTask,
+    task_run: AnyTaskRun,
+    database: str,
+    queryset: "QuerySet[Task] | QuerySet[RecurringTask]",
+    locked_at: datetime | None,
+) -> None:
+    # Refresh `locked_at` so the SQL reaper does not free the task while the
+    # timed-out callable still runs; if this process dies, the reaper does.
+    def _watch() -> None:
+        nonlocal locked_at
+        try:
+            while not wait(
+                [future], timeout=LOCK_HEARTBEAT_INTERVAL.total_seconds()
+            ).done:
+                now = timezone.now()
+                if not queryset.filter(locked_at=locked_at).update(locked_at=now):
+                    logger.error(
+                        "Lost lock of timed-out task '%s', with id %d",
+                        task.task_identifier,
+                        task.pk,
+                    )
+                    return
+                locked_at = now
+
+            fields: dict[str, typing.Any] = {
+                "is_locked": task.is_locked,
+                "locked_at": task.locked_at,
+            }
+            if isinstance(task, Task):
+                fields.update(
+                    completed=task.completed,
+                    num_failures=task.num_failures,
+                    scheduled_for=task.scheduled_for,
+                )
+            elif isinstance(task, RecurringTask):
+                fields.update(
+                    is_disabled=task.is_disabled,
+                    num_consecutive_failures=task.num_consecutive_failures,
+                )
+            if queryset.filter(locked_at=locked_at).update(**fields):
+                task_run.save(using=database)
+        except Exception:
+            logger.exception(
+                "Failed to release lock of timed-out task '%s', with id %d",
+                task.task_identifier,
+                task.pk,
+            )
+        finally:
+            connections.close_all()
+
+    Thread(target=_watch, daemon=True).start()
+
+
 def _run_task(
     task: T,
     task_run: AnyTaskRun | None = None,
-) -> typing.Tuple[T, AnyTaskRun]:
+) -> typing.Tuple[T, AnyTaskRun, "Future[None] | None"]:
     assert settings.TASK_PROCESSOR_MODE, (
         "Attempt to run tasks in a non-task-processor environment"
     )
@@ -160,6 +244,8 @@ def _run_task(
     # A failure, unless the task completes
     result: str = TaskResult.FAILURE.value
     executor = None
+    future: "Future[None] | None" = None
+    running_future: "Future[None] | None" = None
 
     extracted_ctx = propagate.extract(task.trace_context or {})
     tracer = trace.get_tracer("task_processor", version("flagsmith-common"))
@@ -194,6 +280,8 @@ def _run_task(
             span.record_exception(e)
 
             task.mark_failure()
+            if future is not None and not future.done():
+                running_future = future
 
             task_run.result = result = TaskResult.FAILURE.value
             task_run.error_details = str(traceback.format_exc())
@@ -246,4 +334,4 @@ def _run_task(
         span.end()
         otel_context.detach(otel_token)
 
-    return task, task_run
+    return task, task_run, running_future

@@ -2,7 +2,7 @@ import logging
 import time
 import uuid
 from datetime import datetime, timedelta
-from threading import Thread
+from threading import Event, Thread
 
 import pytest
 from django.core.cache import cache
@@ -14,6 +14,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 from opentelemetry.trace import StatusCode
 from pytest_django.fixtures import SettingsWrapper
+from pytest_mock import MockerFixture
 
 from common.test_tools.types import AssertMetricFixture, RunTasksFixture
 from task_processor.decorators import (
@@ -136,11 +137,7 @@ def test_run_task__timeout__kills_task(
         "indicating it's waiting for the worker thread to finish"
     )
 
-    assert (
-        len(task_runs)
-        == TaskRun.objects.using(current_database).filter(task=task).count()
-        == 1
-    )
+    assert len(task_runs) == 1
     task_run = task_runs[0]
     assert task_run.result == TaskResult.FAILURE.value
     assert task_run.started_at
@@ -151,8 +148,7 @@ def test_run_task__timeout__kills_task(
     task.refresh_from_db(using=current_database)
 
     assert task.completed is False
-    assert task.num_failures == 1
-    assert task.is_locked is False
+    assert task.is_locked is True
 
     assert len(caplog.records) == 1
     assert caplog.records[0].message == (
@@ -241,8 +237,8 @@ def test_run_recurring_task__timeout__kills_task(
 
     task.refresh_from_db(using=current_database)
 
-    assert task.locked_at is None
-    assert task.is_locked is False
+    assert task.locked_at is not None
+    assert task.is_locked is True
 
     assert len(caplog.records) == 1
     assert caplog.records[0].message == (
@@ -1292,7 +1288,65 @@ def test_run_task__timeout__does_not_block(
 
     task.refresh_from_db(using=current_database)
     assert task.completed is False
+    assert task.is_locked is True
+
+
+@pytest.mark.multi_database(transaction=True)
+@pytest.mark.task_processor_mode
+def test_run_tasks__timed_out_task_still_running__not_picked_again_until_finished(
+    current_database: str,
+    mocker: MockerFixture,
+) -> None:
+    # Given - a task that keeps running past its timeout until released
+    mocker.patch(
+        "task_processor.processor.LOCK_HEARTBEAT_INTERVAL",
+        timedelta(milliseconds=50),
+    )
+    release = Event()
+    calls: list[int] = []
+
+    @register_task_handler(timeout=timedelta(milliseconds=100))
+    def _blocking_task() -> None:
+        calls.append(1)
+        release.wait(10)
+
+    task = Task.create(
+        _blocking_task.task_identifier,
+        scheduled_for=timezone.now(),
+        timeout=timedelta(milliseconds=100),
+    )
+    task.save(using=current_database)
+
+    # When - the first run times out while the callable is still running
+    first_runs = run_tasks(current_database)
+    task.refresh_from_db(using=current_database)
+    claimed_at = task.locked_at
+    time.sleep(0.3)
+    second_runs = run_tasks(current_database)
+
+    # Then - the task stays locked with a fresh lock and is not started again
+    assert len(first_runs) == 1
+    assert first_runs[0].result == TaskResult.FAILURE.value
+    assert second_runs == []
+    assert calls == [1]
+    task.refresh_from_db(using=current_database)
+    assert task.is_locked is True
+    assert claimed_at is not None and task.locked_at is not None
+    assert task.locked_at > claimed_at
+
+    # When - the timed-out callable finally finishes
+    release.set()
+    for _ in range(50):
+        task.refresh_from_db(using=current_database)
+        if not task.is_locked:
+            break
+        time.sleep(0.1)
+
+    # Then - the single failure is recorded and the task can be retried
+    assert task.is_locked is False
+    assert task.locked_at is None
     assert task.num_failures == 1
+    assert TaskRun.objects.using(current_database).filter(task=task).count() == 1
 
 
 PARENT_TRACE_ID = 0x0AF7651916CD43DD8448EB211C80319C
