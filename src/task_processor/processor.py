@@ -7,7 +7,7 @@ from datetime import timedelta
 from importlib.metadata import version
 
 from django.conf import settings
-from django.db import close_old_connections
+from django.db import close_old_connections, connections
 from django.utils import timezone
 from opentelemetry import context as otel_context
 from opentelemetry import propagate, trace
@@ -38,35 +38,46 @@ def run_tasks(database: str, num_tasks: int = 1) -> list[TaskRun]:
         raise ValueError("Number of tasks to process must be at least one")
 
     task_manager: TaskManager = Task.objects.db_manager(database)
-    tasks = task_manager.get_tasks_to_process(num_tasks)
-    if tasks:
-        logger.debug(f"Running {len(tasks)} task(s) from database '{database}'")
+    task_runs: list[TaskRun] = []
 
-        executed_tasks = []
-        task_runs = []
+    # Claim one task at a time so that each task's `locked_at` is set when it
+    # starts running, not when an earlier task in the same batch started.
+    for _ in range(num_tasks):
+        tasks = list(task_manager.get_tasks_to_process(1))
+        if not tasks:
+            break
 
-        for task in tasks:
-            task, task_run = _run_task(task)
+        task = tasks[0]
+        logger.debug(f"Running task id={task.pk} from database '{database}'")
 
-            executed_tasks.append(task)
-            assert isinstance(task_run, TaskRun)
-            task_runs.append(task_run)
+        claimed_at = task.locked_at
+        task, task_run = _run_task(task)
+        assert isinstance(task_run, TaskRun)
 
-        if executed_tasks:
-            Task.objects.using(database).bulk_update(
-                executed_tasks,
-                fields=["completed", "num_failures", "is_locked", "scheduled_for"],
-            )
+        # task.run() may have idled the DB connection past the server's
+        # session timeout; drop stale connections so the writes below open
+        # a fresh one. Closing inside an atomic block would break it.
+        if not connections[database].in_atomic_block:
+            close_old_connections()
 
-        if task_runs:
-            TaskRun.objects.using(database).bulk_create(task_runs)
-            logger.debug(
-                f"Finished running {len(task_runs)} task(s) from database '{database}'"
-            )
+        # Only write the new state if our lock was not reclaimed meanwhile,
+        # so that we never clear another worker's lock.
+        Task.objects.using(database).filter(pk=task.pk, locked_at=claimed_at).update(
+            completed=task.completed,
+            num_failures=task.num_failures,
+            is_locked=task.is_locked,
+            locked_at=task.locked_at,
+            scheduled_for=task.scheduled_for,
+        )
+        task_run.save(using=database)
+        task_runs.append(task_run)
 
-        return task_runs
+    if task_runs:
+        logger.debug(
+            f"Finished running {len(task_runs)} task(s) from database '{database}'"
+        )
 
-    return []
+    return task_runs
 
 
 def run_recurring_task(database: str) -> RecurringTaskRun | None:

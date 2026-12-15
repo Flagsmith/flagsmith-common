@@ -160,6 +160,43 @@ def test_run_task__timeout__kills_task(
     )
 
 
+@pytest.mark.multi_database
+@pytest.mark.task_processor_mode
+def test_run_task__locked_task_after_timeout__runs_task(
+    current_database: str,
+    dummy_task: TaskHandler[[str, str]],
+) -> None:
+    # Given - a task left locked by a worker that died after claiming it
+    task = Task.create(dummy_task.task_identifier, scheduled_for=timezone.now())
+    task.is_locked = True
+    task.locked_at = timezone.now() - timedelta(hours=1)
+    task.save(using=current_database)
+
+    # When
+    task_runs = run_tasks(current_database)
+
+    # Then
+    assert cache.get(DEFAULT_CACHE_KEY) == DEFAULT_CACHE_VALUE
+    assert len(task_runs) == 1
+    assert task_runs[0].result == TaskResult.SUCCESS.value
+
+    abandoned_run = (
+        TaskRun.objects.using(current_database)
+        .filter(task=task)
+        .exclude(pk=task_runs[0].pk)
+        .get()
+    )
+    assert abandoned_run.result == TaskResult.FAILURE.value
+    assert abandoned_run.error_details
+    assert TaskAbandonedError.__name__ in abandoned_run.error_details
+
+    task.refresh_from_db(using=current_database)
+    assert task.completed is True
+    assert task.num_failures == 1
+    assert task.is_locked is False
+    assert task.locked_at is None
+
+
 @pytest.mark.multi_database(transaction=True)
 @pytest.mark.task_processor_mode
 def test_run_recurring_task__timeout__kills_task(
