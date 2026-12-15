@@ -4,7 +4,7 @@ from datetime import datetime, time, timedelta
 from threading import Thread
 
 from django.conf import settings
-from django.db import connections
+from django.db import DEFAULT_DB_ALIAS, connections, router
 from django.db.transaction import on_commit
 from django.utils import timezone
 from opentelemetry import propagate
@@ -110,7 +110,12 @@ class TaskHandler(typing.Generic[TaskParameters]):
                 logger.warning(e)
                 return None
 
-            task.save()
+            if router.db_for_write(Task) != DEFAULT_DB_ALIAS:
+                # The task database is a separate connection, so only enqueue
+                # once the caller's data on the default database is committed.
+                on_commit(task.save, using=DEFAULT_DB_ALIAS)
+            else:
+                task.save()
             return task
         return None
 

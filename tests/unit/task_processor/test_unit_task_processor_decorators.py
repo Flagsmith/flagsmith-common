@@ -289,6 +289,33 @@ def test_create_task__with_priority__sets_expected_priority(
     assert task.priority == TaskPriority.HIGH
 
 
+@pytest.mark.django_db(databases="__all__")
+def test_delay__separate_task_database__saves_task_after_default_commit(
+    settings: SettingsWrapper,
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+) -> None:
+    # Given
+    settings.TASK_RUN_METHOD = TaskRunMethod.TASK_PROCESSOR
+    settings.TASK_PROCESSOR_DATABASES = ["task_processor"]
+    settings.DATABASE_ROUTERS = ["task_processor.routers.TaskProcessorRouter"]
+
+    @register_task_handler()
+    def my_function(*args: typing.Any, **kwargs: typing.Any) -> None:
+        pass
+
+    # When
+    with django_capture_on_commit_callbacks() as callbacks:
+        task = my_function.delay()
+
+        # Then
+        assert task is not None
+        assert not Task.objects.using("task_processor").exists()
+
+    for callback in callbacks:
+        callback()
+    assert Task.objects.using("task_processor").filter(pk=task.pk).exists()
+
+
 @pytest.mark.django_db
 def test_delay__active_trace__persists_trace_context_on_task() -> None:
     # Given
