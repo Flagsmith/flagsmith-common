@@ -326,6 +326,46 @@ def test_run_recurring_task__locked_task_after_timeout__runs_task(
 
 @pytest.mark.multi_database(transaction=True)
 @pytest.mark.task_processor_mode
+def test_run_recurring_task__locked_task_within_timeout__not_picked(
+    current_database: str,
+) -> None:
+    # Given - a task locked by a worker that is still within the default
+    # 30 minute timeout
+    @register_recurring_task(run_every=timedelta(minutes=5))
+    def _dummy_recurring_task() -> None:
+        cache.set(DEFAULT_CACHE_KEY, DEFAULT_CACHE_VALUE)
+
+    initialise()
+
+    task = RecurringTask.objects.using(current_database).get(
+        task_identifier="test_unit_task_processor_processor._dummy_recurring_task",
+    )
+    live_run = RecurringTaskRun.objects.using(current_database).create(
+        task=task,
+        started_at=timezone.now() - timedelta(minutes=29, seconds=30),
+    )
+    locked_at = timezone.now() - timedelta(minutes=29, seconds=30)
+    task.is_locked = True
+    task.locked_at = locked_at
+    task.save(using=current_database)
+
+    # When
+    task_run = run_recurring_task(current_database)
+
+    # Then
+    assert task_run is None
+    assert cache.get(DEFAULT_CACHE_KEY) is None
+
+    live_run.refresh_from_db(using=current_database)
+    assert live_run.result is None
+
+    task.refresh_from_db(using=current_database)
+    assert task.is_locked is True
+    assert task.locked_at == locked_at
+
+
+@pytest.mark.multi_database(transaction=True)
+@pytest.mark.task_processor_mode
 def test_run_recurring_task__abandoned_run__reconciled_as_failure(
     current_database: str,
 ) -> None:
