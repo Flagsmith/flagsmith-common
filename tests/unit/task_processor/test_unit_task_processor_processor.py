@@ -584,6 +584,44 @@ def test_run_recurring_task__unregistered_old_task__deletes_task(
 
 @pytest.mark.multi_database
 @pytest.mark.task_processor_mode
+def test_run_tasks__failed_task__not_retried_in_same_batch(
+    current_database: str,
+    raise_exception_task: TaskHandler[[str]],
+    dummy_task: TaskHandler[[str, str]],
+) -> None:
+    # Given
+    failing_task = Task.create(
+        raise_exception_task.task_identifier,
+        args=("Error!",),
+        scheduled_for=timezone.now(),
+        priority=TaskPriority.HIGHEST,
+    )
+    failing_task.save(using=current_database)
+    other_task = Task.create(
+        dummy_task.task_identifier,
+        scheduled_for=timezone.now(),
+        priority=TaskPriority.LOWER,
+    )
+    other_task.save(using=current_database)
+
+    # When
+    task_runs = run_tasks(current_database, num_tasks=3)
+
+    # Then
+    assert [task_run.task_id for task_run in task_runs] == [
+        failing_task.pk,
+        other_task.pk,
+    ]
+    assert cache.get(DEFAULT_CACHE_KEY) == DEFAULT_CACHE_VALUE
+
+    failing_task.refresh_from_db(using=current_database)
+    assert failing_task.num_failures == 1
+    assert failing_task.is_locked is False
+    assert failing_task.locked_at is None
+
+
+@pytest.mark.multi_database
+@pytest.mark.task_processor_mode
 def test_run_task__failure__creates_task_run_object(
     caplog: pytest.LogCaptureFixture,
     current_database: str,
@@ -619,7 +657,7 @@ def test_run_task__failure__creates_task_run_object(
     assert logs == [
         (
             logging.DEBUG,
-            f"Running 1 task(s) from database '{current_database}'",
+            f"Running task id={task.id} from database '{current_database}'",
         ),
         (
             logging.DEBUG,

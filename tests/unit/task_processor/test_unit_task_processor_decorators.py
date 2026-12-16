@@ -316,6 +316,34 @@ def test_delay__separate_task_database__saves_task_after_default_commit(
     assert Task.objects.using("task_processor").filter(pk=task.pk).exists()
 
 
+@pytest.mark.django_db(databases="__all__")
+def test_delay__separate_task_database_with_queue_size__does_not_exceed_queue_size(
+    settings: SettingsWrapper,
+    django_capture_on_commit_callbacks: DjangoCaptureOnCommitCallbacks,
+) -> None:
+    # Given
+    settings.TASK_RUN_METHOD = TaskRunMethod.TASK_PROCESSOR
+    settings.TASK_PROCESSOR_DATABASES = ["task_processor"]
+    settings.DATABASE_ROUTERS = ["task_processor.routers.TaskProcessorRouter"]
+
+    @register_task_handler(queue_size=1)
+    def my_function(*args: typing.Any, **kwargs: typing.Any) -> None:
+        pass
+
+    # When
+    with django_capture_on_commit_callbacks(execute=True):
+        for _ in range(4):
+            my_function.delay()
+
+    # Then
+    assert (
+        Task.objects.using("task_processor")
+        .filter(task_identifier=my_function.task_identifier)
+        .count()
+        == 2
+    )
+
+
 @pytest.mark.django_db
 def test_delay__active_trace__persists_trace_context_on_task() -> None:
     # Given

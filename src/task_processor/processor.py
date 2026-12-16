@@ -45,6 +45,10 @@ def run_tasks(database: str, num_tasks: int = 1) -> list[TaskRun]:
 
     task_manager: TaskManager = Task.objects.db_manager(database)
     task_runs: list[TaskRun] = []
+    attempted_task_ids: set[int] = set()
+    # Tasks that failed earlier in this batch and were claimed again. They stay
+    # locked until the batch ends, so that other tasks get a turn.
+    held_tasks: list[Task] = []
 
     # Claim one task at a time so that each task's `locked_at` is set when it
     # starts running, not when an earlier task in the same batch started.
@@ -54,6 +58,10 @@ def run_tasks(database: str, num_tasks: int = 1) -> list[TaskRun]:
             break
 
         task = tasks[0]
+        if task.pk in attempted_task_ids:
+            held_tasks.append(task)
+            continue
+        attempted_task_ids.add(task.pk)
         logger.debug(f"Running task id={task.pk} from database '{database}'")
 
         claimed_at = task.locked_at
@@ -89,6 +97,11 @@ def run_tasks(database: str, num_tasks: int = 1) -> list[TaskRun]:
             scheduled_for=task.scheduled_for,
         )
         task_run.save(using=database)
+
+    for task in held_tasks:
+        Task.objects.using(database).filter(
+            pk=task.pk, locked_at=task.locked_at
+        ).update(is_locked=False, locked_at=None)
 
     if task_runs:
         logger.debug(
@@ -183,7 +196,21 @@ def _hold_lock_until_done(
                 [future], timeout=LOCK_HEARTBEAT_INTERVAL.total_seconds()
             ).done:
                 now = timezone.now()
-                if not queryset.filter(locked_at=locked_at).update(locked_at=now):
+                try:
+                    updated = queryset.filter(locked_at=locked_at).update(
+                        locked_at=now
+                    )
+                except Exception:
+                    # Keep refreshing the lock on a new connection while the
+                    # callable still runs.
+                    logger.exception(
+                        "Failed to refresh lock of timed-out task '%s', with id %d",
+                        task.task_identifier,
+                        task.pk,
+                    )
+                    connections.close_all()
+                    continue
+                if not updated:
                     logger.error(
                         "Lost lock of timed-out task '%s', with id %d",
                         task.task_identifier,
