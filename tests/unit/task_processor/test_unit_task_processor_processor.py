@@ -1,8 +1,9 @@
 import logging
 import time
+import typing
 import uuid
 from datetime import datetime, timedelta
-from threading import Thread
+from threading import Event, Thread
 
 import pytest
 from django.core.cache import cache
@@ -14,8 +15,10 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 from opentelemetry.trace import StatusCode
 from pytest_django.fixtures import SettingsWrapper
+from pytest_mock import MockerFixture
 
 from common.test_tools.types import AssertMetricFixture, RunTasksFixture
+from task_processor import processor
 from task_processor.decorators import (
     TaskHandler,
     register_recurring_task,
@@ -136,11 +139,7 @@ def test_run_task__timeout__kills_task(
         "indicating it's waiting for the worker thread to finish"
     )
 
-    assert (
-        len(task_runs)
-        == TaskRun.objects.using(current_database).filter(task=task).count()
-        == 1
-    )
+    assert len(task_runs) == 1
     task_run = task_runs[0]
     assert task_run.result == TaskResult.FAILURE.value
     assert task_run.started_at
@@ -151,13 +150,49 @@ def test_run_task__timeout__kills_task(
     task.refresh_from_db(using=current_database)
 
     assert task.completed is False
-    assert task.num_failures == 1
-    assert task.is_locked is False
+    assert task.is_locked is True
 
     assert len(caplog.records) == 1
     assert caplog.records[0].message == (
         f"Failed to execute task '{task.task_identifier}', with id {task.id}. Exception: TimeoutError()"
     )
+
+
+@pytest.mark.multi_database
+@pytest.mark.task_processor_mode
+def test_run_task__locked_task_after_timeout__runs_task(
+    current_database: str,
+    dummy_task: TaskHandler[[str, str]],
+) -> None:
+    # Given - a task left locked by a worker that died after claiming it
+    task = Task.create(dummy_task.task_identifier, scheduled_for=timezone.now())
+    task.is_locked = True
+    task.locked_at = timezone.now() - timedelta(hours=1)
+    task.save(using=current_database)
+
+    # When
+    task_runs = run_tasks(current_database)
+
+    # Then
+    assert cache.get(DEFAULT_CACHE_KEY) == DEFAULT_CACHE_VALUE
+    assert len(task_runs) == 1
+    assert task_runs[0].result == TaskResult.SUCCESS.value
+
+    abandoned_run = (
+        TaskRun.objects.using(current_database)
+        .filter(task=task)
+        .exclude(pk=task_runs[0].pk)
+        .get()
+    )
+    assert abandoned_run.result == TaskResult.FAILURE.value
+    assert abandoned_run.error_details
+    assert TaskAbandonedError.__name__ in abandoned_run.error_details
+
+    task.refresh_from_db(using=current_database)
+    assert task.completed is True
+    assert task.num_failures == 1
+    assert task.is_locked is False
+    assert task.locked_at is None
 
 
 @pytest.mark.multi_database(transaction=True)
@@ -204,8 +239,8 @@ def test_run_recurring_task__timeout__kills_task(
 
     task.refresh_from_db(using=current_database)
 
-    assert task.locked_at is None
-    assert task.is_locked is False
+    assert task.locked_at is not None
+    assert task.is_locked is True
 
     assert len(caplog.records) == 1
     assert caplog.records[0].message == (
@@ -285,6 +320,46 @@ def test_run_recurring_task__locked_task_after_timeout__runs_task(
     task.refresh_from_db(using=current_database)
     assert task.is_locked is False
     assert task.locked_at is None
+
+
+@pytest.mark.multi_database(transaction=True)
+@pytest.mark.task_processor_mode
+def test_run_recurring_task__locked_task_within_timeout__not_picked(
+    current_database: str,
+) -> None:
+    # Given - a task locked by a worker that is still within the default
+    # 30 minute timeout
+    @register_recurring_task(run_every=timedelta(minutes=5))
+    def _dummy_recurring_task() -> None:
+        cache.set(DEFAULT_CACHE_KEY, DEFAULT_CACHE_VALUE)
+
+    initialise()
+
+    task = RecurringTask.objects.using(current_database).get(
+        task_identifier="test_unit_task_processor_processor._dummy_recurring_task",
+    )
+    live_run = RecurringTaskRun.objects.using(current_database).create(
+        task=task,
+        started_at=timezone.now() - timedelta(minutes=29, seconds=30),
+    )
+    locked_at = timezone.now() - timedelta(minutes=29, seconds=30)
+    task.is_locked = True
+    task.locked_at = locked_at
+    task.save(using=current_database)
+
+    # When
+    task_run = run_recurring_task(current_database)
+
+    # Then
+    assert task_run is None
+    assert cache.get(DEFAULT_CACHE_KEY) is None
+
+    live_run.refresh_from_db(using=current_database)
+    assert live_run.result is None
+
+    task.refresh_from_db(using=current_database)
+    assert task.is_locked is True
+    assert task.locked_at == locked_at
 
 
 @pytest.mark.multi_database(transaction=True)
@@ -511,6 +586,90 @@ def test_run_recurring_task__unregistered_old_task__deletes_task(
 
 @pytest.mark.multi_database
 @pytest.mark.task_processor_mode
+def test_run_tasks__failed_task__not_retried_in_same_batch(
+    current_database: str,
+    raise_exception_task: TaskHandler[[str]],
+    dummy_task: TaskHandler[[str, str]],
+) -> None:
+    # Given
+    failing_task = Task.create(
+        raise_exception_task.task_identifier,
+        args=("Error!",),
+        scheduled_for=timezone.now(),
+        priority=TaskPriority.HIGHEST,
+    )
+    failing_task.save(using=current_database)
+    other_task = Task.create(
+        dummy_task.task_identifier,
+        scheduled_for=timezone.now(),
+        priority=TaskPriority.LOWER,
+    )
+    other_task.save(using=current_database)
+
+    # When
+    task_runs = run_tasks(current_database, num_tasks=3)
+
+    # Then
+    assert [task_run.task_id for task_run in task_runs] == [
+        failing_task.pk,
+        other_task.pk,
+    ]
+    assert cache.get(DEFAULT_CACHE_KEY) == DEFAULT_CACHE_VALUE
+
+    failing_task.refresh_from_db(using=current_database)
+    assert failing_task.num_failures == 1
+    assert failing_task.is_locked is False
+    assert failing_task.locked_at is None
+
+
+@pytest.mark.multi_database
+@pytest.mark.task_processor_mode
+def test_run_tasks__error_after_task_held__releases_held_task(
+    current_database: str,
+    mocker: MockerFixture,
+    raise_exception_task: TaskHandler[[str]],
+    dummy_task: TaskHandler[[str, str]],
+) -> None:
+    # Given
+    failing_task = Task.create(
+        raise_exception_task.task_identifier,
+        args=("Error!",),
+        scheduled_for=timezone.now(),
+        priority=TaskPriority.HIGHEST,
+    )
+    failing_task.save(using=current_database)
+    other_task = Task.create(
+        dummy_task.task_identifier,
+        scheduled_for=timezone.now(),
+        priority=TaskPriority.LOWER,
+    )
+    other_task.save(using=current_database)
+
+    real_run_task = processor._run_task
+    run_task_calls = 0
+
+    def _run_task_then_fail(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        nonlocal run_task_calls
+        run_task_calls += 1
+        if run_task_calls > 1:
+            raise RuntimeError("database error")
+        return real_run_task(*args, **kwargs)
+
+    mocker.patch.object(processor, "_run_task", side_effect=_run_task_then_fail)
+
+    # When
+    with pytest.raises(RuntimeError):
+        run_tasks(current_database, num_tasks=3)
+
+    # Then
+    failing_task.refresh_from_db(using=current_database)
+    assert failing_task.num_failures == 1
+    assert failing_task.is_locked is False
+    assert failing_task.locked_at is None
+
+
+@pytest.mark.multi_database
+@pytest.mark.task_processor_mode
 def test_run_task__failure__creates_task_run_object(
     caplog: pytest.LogCaptureFixture,
     current_database: str,
@@ -546,7 +705,7 @@ def test_run_task__failure__creates_task_run_object(
     assert logs == [
         (
             logging.DEBUG,
-            f"Running 1 task(s) from database '{current_database}'",
+            f"Running task id={task.id} from database '{current_database}'",
         ),
         (
             logging.DEBUG,
@@ -1215,7 +1374,65 @@ def test_run_task__timeout__does_not_block(
 
     task.refresh_from_db(using=current_database)
     assert task.completed is False
+    assert task.is_locked is True
+
+
+@pytest.mark.multi_database(transaction=True)
+@pytest.mark.task_processor_mode
+def test_run_tasks__timed_out_task_still_running__not_picked_again_until_finished(
+    current_database: str,
+    mocker: MockerFixture,
+) -> None:
+    # Given - a task that keeps running past its timeout until released
+    mocker.patch(
+        "task_processor.processor.LOCK_HEARTBEAT_INTERVAL",
+        timedelta(milliseconds=50),
+    )
+    release = Event()
+    calls: list[int] = []
+
+    @register_task_handler(timeout=timedelta(milliseconds=100))
+    def _blocking_task() -> None:
+        calls.append(1)
+        release.wait(10)
+
+    task = Task.create(
+        _blocking_task.task_identifier,
+        scheduled_for=timezone.now(),
+        timeout=timedelta(milliseconds=100),
+    )
+    task.save(using=current_database)
+
+    # When - the first run times out while the callable is still running
+    first_runs = run_tasks(current_database)
+    task.refresh_from_db(using=current_database)
+    claimed_at = task.locked_at
+    time.sleep(0.3)
+    second_runs = run_tasks(current_database)
+
+    # Then - the task stays locked with a fresh lock and is not started again
+    assert len(first_runs) == 1
+    assert first_runs[0].result == TaskResult.FAILURE.value
+    assert second_runs == []
+    assert calls == [1]
+    task.refresh_from_db(using=current_database)
+    assert task.is_locked is True
+    assert claimed_at is not None and task.locked_at is not None
+    assert task.locked_at > claimed_at
+
+    # When - the timed-out callable finally finishes
+    release.set()
+    for _ in range(50):
+        task.refresh_from_db(using=current_database)
+        if not task.is_locked:
+            break
+        time.sleep(0.1)
+
+    # Then - the single failure is recorded and the task can be retried
+    assert task.is_locked is False
+    assert task.locked_at is None
     assert task.num_failures == 1
+    assert TaskRun.objects.using(current_database).filter(task=task).count() == 1
 
 
 PARENT_TRACE_ID = 0x0AF7651916CD43DD8448EB211C80319C
