@@ -197,9 +197,7 @@ def _hold_lock_until_done(
             ).done:
                 now = timezone.now()
                 try:
-                    updated = queryset.filter(locked_at=locked_at).update(
-                        locked_at=now
-                    )
+                    updated = queryset.filter(locked_at=locked_at).update(locked_at=now)
                 except Exception:
                     # Keep refreshing the lock on a new connection while the
                     # callable still runs.
