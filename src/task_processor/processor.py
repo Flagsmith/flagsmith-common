@@ -52,56 +52,61 @@ def run_tasks(database: str, num_tasks: int = 1) -> list[TaskRun]:
 
     # Claim one task at a time so that each task's `locked_at` is set when it
     # starts running, not when an earlier task in the same batch started.
-    for _ in range(num_tasks):
-        tasks = list(task_manager.get_tasks_to_process(1))
-        if not tasks:
-            break
+    try:
+        for _ in range(num_tasks):
+            tasks = list(task_manager.get_tasks_to_process(1))
+            if not tasks:
+                break
 
-        task = tasks[0]
-        if task.pk in attempted_task_ids:
-            held_tasks.append(task)
-            continue
-        attempted_task_ids.add(task.pk)
-        logger.debug(f"Running task id={task.pk} from database '{database}'")
+            task = tasks[0]
+            if task.pk in attempted_task_ids:
+                held_tasks.append(task)
+                continue
+            attempted_task_ids.add(task.pk)
+            logger.debug(f"Running task id={task.pk} from database '{database}'")
 
-        claimed_at = task.locked_at
-        task, task_run, running_future = _run_task(task)
-        assert isinstance(task_run, TaskRun)
-        task_runs.append(task_run)
-        if running_future is not None:
-            # The timed-out callable is still running: keep the task locked and
-            # record the failure only once it stops, so it never runs twice at once.
-            _hold_lock_until_done(
-                running_future,
-                task,
-                task_run,
-                database,
-                Task.objects.using(database).filter(pk=task.pk),
-                claimed_at,
+            claimed_at = task.locked_at
+            task, task_run, running_future = _run_task(task)
+            assert isinstance(task_run, TaskRun)
+            task_runs.append(task_run)
+            if running_future is not None:
+                # The timed-out callable is still running: keep the task locked
+                # and record the failure only once it stops, so it never runs
+                # twice at once.
+                _hold_lock_until_done(
+                    running_future,
+                    task,
+                    task_run,
+                    database,
+                    Task.objects.using(database).filter(pk=task.pk),
+                    claimed_at,
+                )
+                continue
+
+            # task.run() may have idled the DB connection past the server's
+            # session timeout; drop stale connections so the writes below open
+            # a fresh one. Closing inside an atomic block would break it.
+            if not connections[database].in_atomic_block:
+                close_old_connections()
+
+            # Only write the new state if our lock was not reclaimed meanwhile,
+            # so that we never clear another worker's lock.
+            Task.objects.using(database).filter(
+                pk=task.pk, locked_at=claimed_at
+            ).update(
+                completed=task.completed,
+                num_failures=task.num_failures,
+                is_locked=task.is_locked,
+                locked_at=task.locked_at,
+                scheduled_for=task.scheduled_for,
             )
-            continue
-
-        # task.run() may have idled the DB connection past the server's
-        # session timeout; drop stale connections so the writes below open
-        # a fresh one. Closing inside an atomic block would break it.
-        if not connections[database].in_atomic_block:
-            close_old_connections()
-
-        # Only write the new state if our lock was not reclaimed meanwhile,
-        # so that we never clear another worker's lock.
-        Task.objects.using(database).filter(pk=task.pk, locked_at=claimed_at).update(
-            completed=task.completed,
-            num_failures=task.num_failures,
-            is_locked=task.is_locked,
-            locked_at=task.locked_at,
-            scheduled_for=task.scheduled_for,
-        )
-        task_run.save(using=database)
-
-    for task in held_tasks:
-        Task.objects.using(database).filter(
-            pk=task.pk, locked_at=task.locked_at
-        ).update(is_locked=False, locked_at=None)
+            task_run.save(using=database)
+    finally:
+        # Release held tasks even if the batch stops on an error.
+        for task in held_tasks:
+            Task.objects.using(database).filter(
+                pk=task.pk, locked_at=task.locked_at
+            ).update(is_locked=False, locked_at=None)
 
     if task_runs:
         logger.debug(

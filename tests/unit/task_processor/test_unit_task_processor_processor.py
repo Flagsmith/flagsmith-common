@@ -1,5 +1,6 @@
 import logging
 import time
+import typing
 import uuid
 from datetime import datetime, timedelta
 from threading import Event, Thread
@@ -17,6 +18,7 @@ from pytest_django.fixtures import SettingsWrapper
 from pytest_mock import MockerFixture
 
 from common.test_tools.types import AssertMetricFixture, RunTasksFixture
+from task_processor import processor
 from task_processor.decorators import (
     TaskHandler,
     register_recurring_task,
@@ -614,6 +616,52 @@ def test_run_tasks__failed_task__not_retried_in_same_batch(
     ]
     assert cache.get(DEFAULT_CACHE_KEY) == DEFAULT_CACHE_VALUE
 
+    failing_task.refresh_from_db(using=current_database)
+    assert failing_task.num_failures == 1
+    assert failing_task.is_locked is False
+    assert failing_task.locked_at is None
+
+
+@pytest.mark.multi_database
+@pytest.mark.task_processor_mode
+def test_run_tasks__error_after_task_held__releases_held_task(
+    current_database: str,
+    mocker: MockerFixture,
+    raise_exception_task: TaskHandler[[str]],
+    dummy_task: TaskHandler[[str, str]],
+) -> None:
+    # Given
+    failing_task = Task.create(
+        raise_exception_task.task_identifier,
+        args=("Error!",),
+        scheduled_for=timezone.now(),
+        priority=TaskPriority.HIGHEST,
+    )
+    failing_task.save(using=current_database)
+    other_task = Task.create(
+        dummy_task.task_identifier,
+        scheduled_for=timezone.now(),
+        priority=TaskPriority.LOWER,
+    )
+    other_task.save(using=current_database)
+
+    real_run_task = processor._run_task
+    run_task_calls = 0
+
+    def _run_task_then_fail(*args: typing.Any, **kwargs: typing.Any) -> typing.Any:
+        nonlocal run_task_calls
+        run_task_calls += 1
+        if run_task_calls > 1:
+            raise RuntimeError("database error")
+        return real_run_task(*args, **kwargs)
+
+    mocker.patch.object(processor, "_run_task", side_effect=_run_task_then_fail)
+
+    # When
+    with pytest.raises(RuntimeError):
+        run_tasks(current_database, num_tasks=3)
+
+    # Then
     failing_task.refresh_from_db(using=current_database)
     assert failing_task.num_failures == 1
     assert failing_task.is_locked is False
