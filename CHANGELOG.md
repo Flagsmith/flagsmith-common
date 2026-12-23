@@ -2,6 +2,23 @@
 
 <a name="v1.5.2"></a>
 
+## [3.17.2](https://github.com/Flagsmith/flagsmith-common/compare/v3.17.1...v3.17.2) (2026-12-23)
+
+
+### CI
+
+* Keep publish workflow working with a read-only default GITHUB_TOKEN ([#310](https://github.com/Flagsmith/flagsmith-common/issues/310)) ([66720dd](https://github.com/Flagsmith/flagsmith-common/commit/66720dd5c308c2f01cfbba0e56130f0b49a5a26c))
+* Publish from a protected environment and pin actions ([#311](https://github.com/Flagsmith/flagsmith-common/issues/311)) ([ba87369](https://github.com/Flagsmith/flagsmith-common/commit/ba87369dbf4db340b25c6e3f2b37ae74de5087c2))
+
+
+### Dependency Updates
+
+* Update dependency django to v5.2.20 [SECURITY] ([#313](https://github.com/Flagsmith/flagsmith-common/issues/313)) ([07bbca2](https://github.com/Flagsmith/flagsmith-common/commit/07bbca2653dfeadf5b959d2179e0aadfcddda0f7))
+* update dependency djangorestframework to v3.18.3 [security] ([#306](https://github.com/Flagsmith/flagsmith-common/issues/306)) ([b918394](https://github.com/Flagsmith/flagsmith-common/commit/b918394377d8f0f6992ba5cfafe3f3e21d5bb98e))
+* Update dependency filelock to v4.3.0 [SECURITY] ([#312](https://github.com/Flagsmith/flagsmith-common/issues/312)) ([a7d54fc](https://github.com/Flagsmith/flagsmith-common/commit/a7d54fcaba2d4cc2310c0a60520706e96a242b8b))
+* update dependency semver to v3.1.3 [security] ([#308](https://github.com/Flagsmith/flagsmith-common/issues/308)) ([0dda10f](https://github.com/Flagsmith/flagsmith-common/commit/0dda10f804203531be872e51c36023cc8a9d0d1c))
+* Update dependency sqlparse to v0.6.1 [SECURITY] ([#316](https://github.com/Flagsmith/flagsmith-common/issues/316)) ([9690d1b](https://github.com/Flagsmith/flagsmith-common/commit/9690d1b87494cc354ff55017784ad56fb9075f2d))
+
 ## [3.17.1](https://github.com/Flagsmith/flagsmith-common/compare/v3.17.0...v3.17.1) (2026-11-30)
 
 
