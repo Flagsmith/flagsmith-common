@@ -669,6 +669,194 @@ class ProjectWorker(UnknownExternalBase, Mixin):
             [],
             id="multiple-bases-skip-unknown-and-inherit-from-known",
         ),
+        pytest.param(
+            """\
+import structlog
+
+logger = structlog.get_logger("gitlab")
+
+
+def _get_bound_logger(config) -> structlog.BoundLogger:
+    return logger.bind(
+        organisation__id=config.project.organisation_id,
+        project__id=config.project_id,
+    )
+
+
+def do_work(config) -> None:
+    log = _get_bound_logger(config)
+    log.info("webhook.registered", gitlab__hook__id=1)
+""",
+            [
+                EventEntry(
+                    name="gitlab.webhook.registered",
+                    level="info",
+                    attributes=frozenset(
+                        {"organisation.id", "project.id", "gitlab.hook.id"}
+                    ),
+                    locations=[SourceLocation(path=PATH, line=15)],
+                ),
+            ],
+            [],
+            id="module-helper-assigned-to-local-variable",
+        ),
+        pytest.param(
+            """\
+import structlog
+
+logger = structlog.get_logger("gitlab")
+
+
+def do_work(config) -> None:
+    _get_bound_logger(config).bind(extra=1).info("webhook.registered")
+
+
+def _get_bound_logger(config) -> structlog.BoundLogger:
+    \"\"\"Return a logger bound to the GitLab configuration.\"\"\"
+    return logger.bind(
+        organisation__id=config.project.organisation_id,
+        project__id=config.project_id,
+    )
+""",
+            [
+                EventEntry(
+                    name="gitlab.webhook.registered",
+                    level="info",
+                    attributes=frozenset({"organisation.id", "project.id", "extra"}),
+                    locations=[SourceLocation(path=PATH, line=7)],
+                ),
+            ],
+            [],
+            id="module-helper-declared-after-caller-and-chained-inline",
+        ),
+        pytest.param(
+            """\
+import structlog
+
+logger = structlog.get_logger("gitlab")
+
+
+def _get_bound_logger(config) -> structlog.BoundLogger:
+    return logger.bind(organisation__id=config.project.organisation_id)
+
+
+def do_work(config) -> None:
+    event_name = "dyn"
+    _get_bound_logger(config).info(event_name)
+""",
+            [],
+            [
+                DocgenEventsWarning(
+                    f"{PATH}:12: cannot statically resolve event name"
+                    f" for `_get_bound_logger(...).info(...)`; skipping."
+                    " Consider annotating the call site with a"
+                    " `# docgen: event=<name>` comment so the catalogue"
+                    " can still pick it up."
+                ),
+            ],
+            id="module-helper-dynamic-event-name-warns-with-helper-name",
+        ),
+        pytest.param(
+            """\
+from typing import Generic, TypeVar
+import structlog
+
+T = TypeVar("T")
+logger = structlog.get_logger("gitlab")
+
+
+class _BaseView(Generic[T]):
+    def _log_for(self, config) -> structlog.BoundLogger:
+        return logger.bind(
+            organisation__id=config.project.organisation_id,
+            project__id=config.project_id,
+        )
+
+
+class BrowseIssues(_BaseView[Issue]):
+    def fetch(self, config) -> None:
+        self._log_for(config).info("issues.fetched", gitlab__project__id=1)
+""",
+            [
+                EventEntry(
+                    name="gitlab.issues.fetched",
+                    level="info",
+                    attributes=frozenset(
+                        {"organisation.id", "project.id", "gitlab.project.id"}
+                    ),
+                    locations=[SourceLocation(path=PATH, line=18)],
+                ),
+            ],
+            [],
+            id="generic-base-class-inherits-accessor",
+        ),
+        pytest.param(
+            """\
+from typing import Generic, TypeVar
+import structlog
+
+T = TypeVar("T")
+logger = structlog.get_logger("gitlab")
+
+
+class _BaseView(Generic[T]):
+    def _log_for(self, config) -> structlog.BoundLogger:
+        return logger.bind(organisation__id=config.project.organisation_id)
+
+
+class BrowseIssues(mod.External[int], _BaseView[Issue, str]):
+    def fetch(self, config) -> None:
+        log = self._log_for(config)
+        log.info("issues.fetched")
+""",
+            [
+                EventEntry(
+                    name="gitlab.issues.fetched",
+                    level="info",
+                    attributes=frozenset({"organisation.id"}),
+                    locations=[SourceLocation(path=PATH, line=16)],
+                ),
+            ],
+            [],
+            id="generic-base-with-external-subscript-and-assigned-accessor",
+        ),
+        pytest.param(
+            """\
+import structlog
+
+logger = structlog.get_logger("gitlab")
+bound = logger.bind(service="gitlab")
+
+
+def _get_bound_logger(config) -> structlog.BoundLogger:
+    return bound.bind(project__id=config.project_id)
+
+
+def do_work(config) -> None:
+    log = _get_bound_logger(config)
+    log.info("webhook.registered")
+""",
+            [
+                EventEntry(
+                    name="gitlab.webhook.registered",
+                    level="info",
+                    attributes=frozenset({"service", "project.id"}),
+                    locations=[SourceLocation(path=PATH, line=13)],
+                ),
+            ],
+            [],
+            id="module-helper-using-module-level-bound-logger",
+        ),
+        pytest.param(
+            """\
+import structlog
+
+factories[0]().info("evt")
+""",
+            [],
+            [],
+            id="subscript-call-target-ignored",
+        ),
     ],
 )
 def test_get_event_entries_from_source__emit_log__expected_entries(
