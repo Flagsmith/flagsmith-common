@@ -156,14 +156,18 @@ class _ScopeVisitor(ast.NodeVisitor):
         self.module_dotted = module_dotted
         self.path = path
         self._scope_stack: list[dict[str, _LoggerScope]] = [{}]
+        self._helper_stack: list[dict[str, _LoggerScope]] = [{}]
         self._class_stack: list[dict[str, _LoggerScope]] = []
         self._module_classes: dict[str, dict[str, _LoggerScope]] = {}
-        self._module_helpers: dict[str, _LoggerScope] = {}
         self.entries: list[EventEntry] = []
 
     @property
     def _scope(self) -> dict[str, _LoggerScope]:
         return self._scope_stack[-1]
+
+    @property
+    def _helpers(self) -> dict[str, _LoggerScope]:
+        return self._helper_stack[-1]
 
     @property
     def _class_scope(self) -> dict[str, _LoggerScope] | None:
@@ -175,14 +179,10 @@ class _ScopeVisitor(ast.NodeVisitor):
             module_dotted=self.module_dotted,
             path=self.path,
         )
-        for stmt in node.body:
-            if isinstance(stmt, ast.FunctionDef):
-                if helper := _resolve_accessor(
-                    stmt,
-                    outer_scopes=module_scopes,
-                    module_helpers=self._module_helpers,
-                ):
-                    self._module_helpers[stmt.name] = helper
+        self._helper_stack[0] = _collect_module_helpers(
+            node.body,
+            module_scopes=module_scopes,
+        )
         self.generic_visit(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
@@ -193,7 +193,7 @@ class _ScopeVisitor(ast.NodeVisitor):
                 if accessor := _resolve_accessor(
                     stmt,
                     outer_scopes=self._scope,
-                    module_helpers=self._module_helpers,
+                    module_helpers=self._helpers,
                 ):
                     class_scope[stmt.name] = accessor
         # Inherit from same-file parents declared earlier (including generic bases).
@@ -209,15 +209,26 @@ class _ScopeVisitor(ast.NodeVisitor):
         self.generic_visit(node)
         self._class_stack.pop()
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._scope_stack.append(dict(self._scope))
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if len(self._scope_stack) > 1:
+            self._scope.pop(node.name, None)
+            self._helpers.pop(node.name, None)
+        params = _param_names(node)
+        self._scope_stack.append(
+            {k: v for k, v in self._scope.items() if k not in params}
+        )
+        self._helper_stack.append(
+            {k: v for k, v in self._helpers.items() if k not in params}
+        )
         self.generic_visit(node)
+        self._helper_stack.pop()
         self._scope_stack.pop()
 
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._scope_stack.append(dict(self._scope))
-        self.generic_visit(node)
-        self._scope_stack.pop()
+        self._visit_function(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
@@ -232,9 +243,13 @@ class _ScopeVisitor(ast.NodeVisitor):
                 node.value,
                 self._scope,
                 class_scope=self._class_scope,
-                module_helpers=self._module_helpers,
+                module_helpers=self._helpers,
             ):
                 self._scope[target_id] = scope
+            elif len(self._scope_stack) > 1:
+                self._scope.pop(target_id, None)
+            if len(self._scope_stack) > 1:
+                self._helpers.pop(target_id, None)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
@@ -243,10 +258,60 @@ class _ScopeVisitor(ast.NodeVisitor):
             self._scope,
             self.path,
             class_scope=self._class_scope,
-            module_helpers=self._module_helpers,
+            module_helpers=self._helpers,
         ):
             self.entries.append(entry)
         self.generic_visit(node)
+
+
+def _param_names(func_def: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    args = func_def.args
+    names = [a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
+    if args.vararg is not None:
+        names.append(args.vararg.arg)
+    if args.kwarg is not None:
+        names.append(args.kwarg.arg)
+    return frozenset(names)
+
+
+def _final_module_functions(body: list[ast.stmt]) -> dict[str, ast.FunctionDef]:
+    """Map each module-level function name to its final definition, dropping any
+    name later rebound by a class, async def, or assignment."""
+    final_defs: dict[str, ast.FunctionDef] = {}
+    for stmt in body:
+        if isinstance(stmt, ast.FunctionDef):
+            final_defs[stmt.name] = stmt
+        elif isinstance(stmt, (ast.AsyncFunctionDef, ast.ClassDef)):
+            final_defs.pop(stmt.name, None)
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    final_defs.pop(target.id, None)
+    return final_defs
+
+
+def _collect_module_helpers(
+    body: list[ast.stmt],
+    *,
+    module_scopes: dict[str, _LoggerScope],
+) -> dict[str, _LoggerScope]:
+    """Resolve module-level bound-logger helpers to a fixed point."""
+    final_defs = _final_module_functions(body)
+    helpers: dict[str, _LoggerScope] = {}
+    changed = True
+    while changed:
+        changed = False
+        for name, func_def in final_defs.items():
+            if name in helpers:
+                continue
+            if helper := _resolve_accessor(
+                func_def,
+                outer_scopes=module_scopes,
+                module_helpers=helpers,
+            ):
+                helpers[name] = helper
+                changed = True
+    return helpers
 
 
 def _base_class_name(base: ast.expr) -> str | None:
@@ -489,10 +554,17 @@ def _resolve_accessor(
     stmt = body[0]
     if not isinstance(stmt, ast.Return) or stmt.value is None:
         return None
+    params = _param_names(func_def)
+    visible_scopes = {k: v for k, v in outer_scopes.items() if k not in params}
+    visible_helpers = (
+        {k: v for k, v in module_helpers.items() if k not in params}
+        if module_helpers is not None
+        else None
+    )
     return _scope_for_emit_target(
         stmt.value,
-        outer_scopes,
-        module_helpers=module_helpers,
+        visible_scopes,
+        module_helpers=visible_helpers,
     )
 
 

@@ -857,6 +857,137 @@ factories[0]().info("evt")
             [],
             id="subscript-call-target-ignored",
         ),
+        pytest.param(
+            """\
+import structlog
+
+logger = structlog.get_logger("gitlab")
+
+
+def _outer_helper(config) -> structlog.BoundLogger:
+    return _inner_helper(config).bind(outer=1)
+
+
+def _inner_helper(config) -> structlog.BoundLogger:
+    return logger.bind(project__id=config.project_id)
+
+
+def do_work(config) -> None:
+    _outer_helper(config).info("webhook.registered")
+""",
+            [
+                EventEntry(
+                    name="gitlab.webhook.registered",
+                    level="info",
+                    attributes=frozenset({"project.id", "outer"}),
+                    locations=[SourceLocation(path=PATH, line=15)],
+                ),
+            ],
+            [],
+            id="module-helper-delegating-to-helper-declared-later",
+        ),
+        pytest.param(
+            """\
+import structlog
+
+logger = structlog.get_logger("gitlab")
+
+
+def _get_bound_logger(logger, *args, **kwargs) -> structlog.BoundLogger:
+    return logger.bind(project__id=1)
+
+
+def do_work(other) -> None:
+    _get_bound_logger(other).info("webhook.registered")
+""",
+            [],
+            [],
+            id="module-helper-parameter-shadowing-logger-ignored",
+        ),
+        pytest.param(
+            """\
+import structlog
+
+logger = structlog.get_logger("gitlab")
+
+
+def _get_bound_logger() -> structlog.BoundLogger:
+    return logger.bind(project__id=1)
+
+
+def _get_bound_logger():
+    return other()
+
+
+def do_work() -> None:
+    _get_bound_logger().info("webhook.registered")
+""",
+            [],
+            [],
+            id="module-helper-redefined-as-non-accessor-ignored",
+        ),
+        pytest.param(
+            """\
+import structlog
+
+logger = structlog.get_logger("gitlab")
+
+
+def _get_bound_logger() -> structlog.BoundLogger:
+    return logger.bind(project__id=1)
+
+
+_get_bound_logger = other
+
+
+def do_work() -> None:
+    _get_bound_logger().info("webhook.registered")
+""",
+            [],
+            [],
+            id="module-helper-rebound-at-module-level-ignored",
+        ),
+        pytest.param(
+            """\
+import structlog
+
+logger = structlog.get_logger("gitlab")
+
+
+def _get_bound_logger() -> structlog.BoundLogger:
+    return logger.bind(project__id=1)
+
+
+def shadowed_by_param(_get_bound_logger) -> None:
+    _get_bound_logger().info("webhook.shadowed_param")
+
+
+def shadowed_by_local() -> None:
+    _get_bound_logger = other
+    _get_bound_logger().info("webhook.shadowed_local")
+
+
+def shadowed_by_nested_def() -> None:
+    def _get_bound_logger():
+        return other()
+
+    _get_bound_logger().info("webhook.shadowed_nested")
+
+
+def unshadowed() -> None:
+    _get_bound_logger().info("webhook.registered")
+""",
+            [
+                EventEntry(
+                    name="gitlab.webhook.registered",
+                    level="info",
+                    attributes=frozenset({"project.id"}),
+                    locations=[SourceLocation(path=PATH, line=27)],
+                ),
+            ],
+            [],
+            id="module-helper-shadowed-by-param-or-local-does-not-leak",
+        ),
     ],
 )
 def test_get_event_entries_from_source__emit_log__expected_entries(
