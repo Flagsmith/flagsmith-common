@@ -11,6 +11,7 @@ import sentry_sdk
 import structlog
 from sentry_sdk.envelope import Envelope
 from sentry_sdk.transport import Transport
+from structlog.typing import EventDict, WrappedLogger
 
 from common.core.logging import setup_logging
 
@@ -291,6 +292,69 @@ def test_setup_logging__application_loggers__third_party_filtered(
     output = capsys.readouterr().out
     assert "app message" in output
     assert "noisy third-party message" not in output
+
+
+def test_setup_logging__structlog_logger_not_in_application_loggers__logs_at_log_level(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Given
+    otel_events: list[str] = []
+
+    def record_otel_event(
+        logger: WrappedLogger, method_name: str, event_dict: EventDict
+    ) -> EventDict:
+        otel_events.append(event_dict["event"])
+        return event_dict
+
+    setup_logging(
+        log_level="INFO",
+        log_format="generic",
+        application_loggers=["myapp"],
+        otel_processors=[record_otel_event],
+    )
+    structured_logger = structlog.get_logger("unlisted_domain")
+
+    # When
+    structured_logger.info("thing.happened")
+
+    # Then
+    assert "thing.happened" in capsys.readouterr().out
+    assert otel_events == ["thing.happened"]
+    assert logging.getLogger().level == logging.WARNING
+
+
+def test_setup_logging__structlog_logger_with_level__keeps_level(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Given
+    logging.getLogger("quiet_domain").setLevel(logging.ERROR)
+    setup_logging(log_level="INFO", log_format="generic")
+    structured_logger = structlog.get_logger("quiet_domain")
+
+    # When
+    structured_logger.info("quiet.info")
+    structured_logger.error("quiet.error")
+
+    # Then
+    output = capsys.readouterr().out
+    assert "quiet.info" not in output
+    assert "quiet.error" in output
+
+
+def test_setup_logging__custom_config_file__structlog_logger_level_unset(
+    tmp_path: Path,
+) -> None:
+    # Given
+    config_file = tmp_path / "logging.json"
+    config_file.write_text(json.dumps({"version": 1}))
+    setup_logging(logging_configuration_file=str(config_file))
+    structured_logger = structlog.get_logger("configured_domain")
+
+    # When
+    structured_logger.info("configured.logged")
+
+    # Then
+    assert logging.getLogger("configured_domain").level == logging.NOTSET
 
 
 def test_setup_logging__stdlib_error__sentry_captures_clean_message(

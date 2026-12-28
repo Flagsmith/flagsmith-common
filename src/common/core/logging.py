@@ -56,16 +56,21 @@ def setup_logging(
             These loggers are set to ``log_level`` while the root logger uses
             ``max(log_level, WARNING)`` to suppress noise from third-party
             libraries. If ``log_level`` is DEBUG, everything logs at DEBUG.
+            structlog loggers always log at ``log_level``, so only stdlib
+            loggers need to be listed.
         extra_foreign_processors: Additional structlog processors to run in
             the ``foreign_pre_chain`` for stdlib log records (e.g. the
             Gunicorn access log field extractor).
     """
+    # A logging configuration file sets every level itself.
+    structlog_log_level: int | None = None
     if logging_configuration_file:
         with open(logging_configuration_file) as f:
             config = json.load(f)
         logging.config.dictConfig(config)
     else:
         log_level_int = logging.getLevelNamesMapping()[log_level.upper()]
+        structlog_log_level = log_level_int
         root_level_int = logging.getLevelNamesMapping()[LOGGING_DEFAULT_ROOT_LOG_LEVEL]
         # Suppress third-party noise at WARNING, but if the user requests
         # DEBUG, honour that for the entire process.
@@ -98,6 +103,7 @@ def setup_logging(
         log_format=log_format,
         extra_foreign_processors=extra_foreign_processors,
         otel_processors=otel_processors,
+        log_level=structlog_log_level,
     )
 
 
@@ -173,12 +179,31 @@ def wrap_for_formatter(
     return args, stdlib_kwargs
 
 
+class ApplicationLoggerFactory(structlog.stdlib.LoggerFactory):
+    """Create the stdlib logger behind each structlog logger at `log_level`."""
+
+    def __init__(self, log_level: int | None) -> None:
+        # Name `structlog.get_logger()` after its caller, not this module.
+        super().__init__(ignore_frame_names=[__name__])
+        self.log_level = log_level
+
+    def __call__(self, *args: Any) -> logging.Logger:
+        stdlib_logger = super().__call__(*args)
+        if self.log_level is not None and stdlib_logger.level == logging.NOTSET:
+            stdlib_logger.setLevel(self.log_level)
+        return stdlib_logger
+
+
 def setup_structlog(
     log_format: str,
     extra_foreign_processors: list[Processor] | None = None,
     otel_processors: list[Processor] | None = None,
+    log_level: int | None = None,
 ) -> None:
-    """Configure structlog to route through stdlib logging."""
+    """Configure structlog to route through stdlib logging.
+
+    If `log_level` is given, structlog loggers log at that level.
+    """
 
     if log_format == "json":
         renderer_processors: list[Processor] = [
@@ -232,6 +257,6 @@ def setup_structlog(
         ],
         wrapper_class=structlog.stdlib.BoundLogger,
         context_class=dict,
-        logger_factory=structlog.stdlib.LoggerFactory(),
+        logger_factory=ApplicationLoggerFactory(log_level),
         cache_logger_on_first_use=True,
     )
