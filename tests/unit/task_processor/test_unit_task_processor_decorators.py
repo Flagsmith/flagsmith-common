@@ -60,11 +60,9 @@ def test_register_task_handler_run_in_thread__transaction_commit_true__default(
     assert mock_thread_class.call_args.kwargs["daemon"] is True
     mock_thread.start.assert_called_once()
 
-    assert len(caplog.records) == 1
-    assert (
-        caplog.records[0].getMessage()
-        == "Running function my_function in unmanaged thread."
-    )
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("DEBUG", "Running function my_function in unmanaged thread."),
+    ]
 
 
 def test_register_task_handler_run_in_thread__transaction_commit__false(
@@ -92,11 +90,9 @@ def test_register_task_handler_run_in_thread__transaction_commit__false(
     assert mock_thread_class.call_args.kwargs["daemon"] is True
     mock_thread.start.assert_called_once()
 
-    assert len(caplog.records) == 1
-    assert (
-        caplog.records[0].getMessage()
-        == "Running function my_function in unmanaged thread."
-    )
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+        ("DEBUG", "Running function my_function in unmanaged thread."),
+    ]
 
 
 @pytest.mark.parametrize("raises", [False, True])

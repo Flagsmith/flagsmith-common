@@ -271,7 +271,7 @@ def test_using_database_replica__no_replicas__points_to_default(
         using_database_replica(manager).first()
 
     assert get_logs("common.core.utils") == [
-        ("INFO", "No replicas set up."),
+        ("DEBUG", "No replicas set up."),
     ]
 
 
