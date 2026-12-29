@@ -4,7 +4,7 @@ from datetime import datetime, time, timedelta
 from threading import Thread
 
 from django.conf import settings
-from django.db import connections
+from django.db import DEFAULT_DB_ALIAS, connections, router
 from django.db.transaction import on_commit
 from django.utils import timezone
 from opentelemetry import propagate
@@ -110,9 +110,31 @@ class TaskHandler(typing.Generic[TaskParameters]):
                 logger.warning(e)
                 return None
 
-            task.save()
+            if router.db_for_write(Task) != DEFAULT_DB_ALIAS:
+                # The task database is a separate connection, so only enqueue
+                # once the caller's data on the default database is committed.
+                on_commit(
+                    lambda: self._enqueue_if_queue_not_full(task),
+                    using=DEFAULT_DB_ALIAS,
+                )
+            else:
+                task.save()
             return task
         return None
+
+    def _enqueue_if_queue_not_full(self, task: Task) -> None:
+        # Check the queue again on commit: tasks deferred in the same
+        # transaction were not counted when they were created.
+        if self.queue_size and Task._is_queue_full(
+            task.task_identifier, self.queue_size
+        ):
+            logger.warning(
+                "Queue for task %s is full. Max queue size is %d",
+                task.task_identifier,
+                self.queue_size,
+            )
+            return
+        task.save()
 
     def run_in_thread(
         self,

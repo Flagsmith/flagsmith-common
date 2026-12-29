@@ -85,6 +85,7 @@ class Task(AbstractBaseTask):
     scheduled_for = models.DateTimeField(blank=True, null=True, default=timezone.now)
 
     timeout = models.DurationField(blank=True, null=True)
+    locked_at = models.DateTimeField(blank=True, null=True)
 
     # denormalise failures and completion so that we can use select_for_update
     num_failures = models.IntegerField(default=0)
@@ -143,6 +144,10 @@ class Task(AbstractBaseTask):
             ).count()
             > queue_size
         )
+
+    def unlock(self) -> None:
+        self.is_locked = False
+        self.locked_at = None
 
     def mark_failure(self) -> None:
         super().mark_failure()
