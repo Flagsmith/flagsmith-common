@@ -160,7 +160,7 @@ def using_database_replica(
     local_replicas = [name for name in connections if name.startswith(replica_prefix)]
 
     if not local_replicas:
-        logger.info("No replicas set up.")
+        logger.debug("No replicas set up.")
         return manager
 
     chosen_replica = None

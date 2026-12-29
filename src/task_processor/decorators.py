@@ -132,7 +132,7 @@ class TaskHandler(typing.Generic[TaskParameters]):
         thread = Thread(target=_run, daemon=True)
 
         def _start() -> None:
-            logger.info(
+            logger.debug(
                 "Running function %s in unmanaged thread.", self.unwrapped.__name__
             )
             thread.start()
