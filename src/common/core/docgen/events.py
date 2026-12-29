@@ -156,6 +156,7 @@ class _ScopeVisitor(ast.NodeVisitor):
         self.module_dotted = module_dotted
         self.path = path
         self._scope_stack: list[dict[str, _LoggerScope]] = [{}]
+        self._helper_stack: list[dict[str, _LoggerScope]] = [{}]
         self._class_stack: list[dict[str, _LoggerScope]] = []
         self._module_classes: dict[str, dict[str, _LoggerScope]] = {}
         self.entries: list[EventEntry] = []
@@ -165,35 +166,69 @@ class _ScopeVisitor(ast.NodeVisitor):
         return self._scope_stack[-1]
 
     @property
+    def _helpers(self) -> dict[str, _LoggerScope]:
+        return self._helper_stack[-1]
+
+    @property
     def _class_scope(self) -> dict[str, _LoggerScope] | None:
         return self._class_stack[-1] if self._class_stack else None
+
+    def visit_Module(self, node: ast.Module) -> None:
+        module_scopes = _collect_module_logger_scopes(
+            node.body,
+            module_dotted=self.module_dotted,
+            path=self.path,
+        )
+        self._helper_stack[0] = _collect_module_helpers(
+            node.body,
+            module_scopes=module_scopes,
+        )
+        self.generic_visit(node)
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         class_scope: dict[str, _LoggerScope] = {}
         # Own methods take precedence — register them first.
         for stmt in node.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if accessor := _resolve_method_accessor(stmt, outer_scopes=self._scope):
+                if accessor := _resolve_accessor(
+                    stmt,
+                    outer_scopes=self._scope,
+                    module_helpers=self._helpers,
+                ):
                     class_scope[stmt.name] = accessor
-        # Inherit from same-file parents declared earlier (Name-typed bases only).
+        # Inherit from same-file parents declared earlier (including generic bases).
         for base in node.bases:
-            if isinstance(base, ast.Name) and base.id in self._module_classes:
-                for method_name, method_scope in self._module_classes[base.id].items():
+            base_name = _base_class_name(base)
+            if base_name is not None and base_name in self._module_classes:
+                for method_name, method_scope in self._module_classes[
+                    base_name
+                ].items():
                     class_scope.setdefault(method_name, method_scope)
         self._module_classes[node.name] = class_scope
         self._class_stack.append(class_scope)
         self.generic_visit(node)
         self._class_stack.pop()
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._scope_stack.append(dict(self._scope))
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if len(self._scope_stack) > 1:
+            self._scope.pop(node.name, None)
+            self._helpers.pop(node.name, None)
+        params = _param_names(node)
+        self._scope_stack.append(
+            {k: v for k, v in self._scope.items() if k not in params}
+        )
+        self._helper_stack.append(
+            {k: v for k, v in self._helpers.items() if k not in params}
+        )
         self.generic_visit(node)
+        self._helper_stack.pop()
         self._scope_stack.pop()
 
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._scope_stack.append(dict(self._scope))
-        self.generic_visit(node)
-        self._scope_stack.pop()
+        self._visit_function(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
@@ -204,16 +239,114 @@ class _ScopeVisitor(ast.NodeVisitor):
                 path=self.path,
             ):
                 self._scope[target_id] = scope
-            elif scope := _resolve_bind(node, logger_scopes=self._scope):
+            elif scope := _scope_for_emit_target(
+                node.value,
+                self._scope,
+                class_scope=self._class_scope,
+                module_helpers=self._helpers,
+            ):
                 self._scope[target_id] = scope
+            elif len(self._scope_stack) > 1:
+                self._scope.pop(target_id, None)
+            if len(self._scope_stack) > 1:
+                self._helpers.pop(target_id, None)
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         if entry := _build_entry_from_emit_call(
-            node, self._scope, self.path, class_scope=self._class_scope
+            node,
+            self._scope,
+            self.path,
+            class_scope=self._class_scope,
+            module_helpers=self._helpers,
         ):
             self.entries.append(entry)
         self.generic_visit(node)
+
+
+def _param_names(func_def: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
+    args = func_def.args
+    names = [a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)]
+    if args.vararg is not None:
+        names.append(args.vararg.arg)
+    if args.kwarg is not None:
+        names.append(args.kwarg.arg)
+    return frozenset(names)
+
+
+def _final_module_functions(body: list[ast.stmt]) -> dict[str, ast.FunctionDef]:
+    """Map each module-level function name to its final definition, dropping any
+    name later rebound by a class, async def, or assignment."""
+    final_defs: dict[str, ast.FunctionDef] = {}
+    for stmt in body:
+        if isinstance(stmt, ast.FunctionDef):
+            final_defs[stmt.name] = stmt
+        elif isinstance(stmt, (ast.AsyncFunctionDef, ast.ClassDef)):
+            final_defs.pop(stmt.name, None)
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    final_defs.pop(target.id, None)
+    return final_defs
+
+
+def _collect_module_helpers(
+    body: list[ast.stmt],
+    *,
+    module_scopes: dict[str, _LoggerScope],
+) -> dict[str, _LoggerScope]:
+    """Resolve module-level bound-logger helpers to a fixed point."""
+    final_defs = _final_module_functions(body)
+    helpers: dict[str, _LoggerScope] = {}
+    changed = True
+    while changed:
+        changed = False
+        for name, func_def in final_defs.items():
+            if name in helpers:
+                continue
+            if helper := _resolve_accessor(
+                func_def,
+                outer_scopes=module_scopes,
+                module_helpers=helpers,
+            ):
+                helpers[name] = helper
+                changed = True
+    return helpers
+
+
+def _base_class_name(base: ast.expr) -> str | None:
+    if isinstance(base, ast.Name):
+        return base.id
+    if isinstance(base, ast.Subscript) and isinstance(base.value, ast.Name):
+        return base.value.id
+    return None
+
+
+def _collect_module_logger_scopes(
+    body: list[ast.stmt],
+    *,
+    module_dotted: str,
+    path: Path,
+) -> dict[str, _LoggerScope]:
+    """Pre-scan module-level logger assignments silently for helper resolution."""
+    scopes: dict[str, _LoggerScope] = {}
+    for stmt in body:
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+        ):
+            target_id = stmt.targets[0].id
+            if scope := _resolve_seed(
+                stmt,
+                module_dotted=module_dotted,
+                path=path,
+                warn=False,
+            ):
+                scopes[target_id] = scope
+            elif scope := _scope_for_emit_target(stmt.value, scopes):
+                scopes[target_id] = scope
+    return scopes
 
 
 def _resolve_seed(
@@ -221,6 +354,7 @@ def _resolve_seed(
     *,
     module_dotted: str,
     path: Path,
+    warn: bool = True,
 ) -> _LoggerScope | None:
     call = node.value
     if not isinstance(call, ast.Call):
@@ -236,35 +370,15 @@ def _resolve_seed(
     assert isinstance(target, ast.Name)
     domain = _resolve_domain(call.args[0], module_dotted=module_dotted)
     if domain is None:
-        warnings.warn(
-            f"{path}:{node.lineno}: cannot statically resolve logger domain"
-            f" for `{target.id}`; skipping its events.",
-            DocgenEventsWarning,
-            stacklevel=2,
-        )
+        if warn:
+            warnings.warn(
+                f"{path}:{node.lineno}: cannot statically resolve logger domain"
+                f" for `{target.id}`; skipping its events.",
+                DocgenEventsWarning,
+                stacklevel=2,
+            )
         return None
     return _LoggerScope(domain=domain, bound_attrs=frozenset())
-
-
-def _resolve_bind(
-    node: ast.Assign,
-    *,
-    logger_scopes: dict[str, _LoggerScope],
-) -> _LoggerScope | None:
-    call = node.value
-    if not isinstance(call, ast.Call):
-        return None
-    func = call.func
-    if not isinstance(func, ast.Attribute) or func.attr != "bind":
-        return None
-    if not isinstance(func.value, ast.Name) or func.value.id not in logger_scopes:
-        return None
-    parent = logger_scopes[func.value.id]
-    new_attrs = _kwargs_as_attributes(call.keywords)
-    return _LoggerScope(
-        domain=parent.domain,
-        bound_attrs=parent.bound_attrs | new_attrs,
-    )
 
 
 def _resolve_domain(node: ast.expr, *, module_dotted: str) -> str | None:
@@ -285,13 +399,19 @@ def _build_entry_from_emit_call(
     path: Path,
     *,
     class_scope: dict[str, _LoggerScope] | None = None,
+    module_helpers: dict[str, _LoggerScope] | None = None,
 ) -> EventEntry | None:
     func = node.func
     if not isinstance(func, ast.Attribute):
         return None
     if func.attr not in EMIT_METHOD_NAMES:
         return None
-    scope = _scope_for_emit_target(func.value, logger_scopes, class_scope=class_scope)
+    scope = _scope_for_emit_target(
+        func.value,
+        logger_scopes,
+        class_scope=class_scope,
+        module_helpers=module_helpers,
+    )
     if scope is None:
         if accessor_name := _self_cls_accessor_name(func.value):
             warnings.warn(
@@ -335,6 +455,7 @@ def _scope_for_emit_target(
     logger_scopes: dict[str, _LoggerScope],
     *,
     class_scope: dict[str, _LoggerScope] | None = None,
+    module_helpers: dict[str, _LoggerScope] | None = None,
 ) -> _LoggerScope | None:
     if isinstance(target, ast.Name):
         return logger_scopes.get(target.id)
@@ -349,29 +470,51 @@ def _scope_for_emit_target(
             return class_scope[target.attr]
         return None
     if isinstance(target, ast.Call):
-        func = target.func
-        if not isinstance(func, ast.Attribute):
-            return None
-        # `self.<name>(...)` — method accessor invocation.
-        if (
-            class_scope is not None
-            and isinstance(func.value, ast.Name)
-            and func.value.id in _SELF_OR_CLS
-            and func.attr in class_scope
-        ):
-            return class_scope[func.attr]
-        if func.attr != "bind":
-            return None
-        parent = _scope_for_emit_target(
-            func.value, logger_scopes, class_scope=class_scope
-        )
-        if parent is None:
-            return None
-        return _LoggerScope(
-            domain=parent.domain,
-            bound_attrs=parent.bound_attrs | _kwargs_as_attributes(target.keywords),
+        return _scope_for_call_target(
+            target,
+            logger_scopes,
+            class_scope=class_scope,
+            module_helpers=module_helpers,
         )
     return None
+
+
+def _scope_for_call_target(
+    target: ast.Call,
+    logger_scopes: dict[str, _LoggerScope],
+    *,
+    class_scope: dict[str, _LoggerScope] | None = None,
+    module_helpers: dict[str, _LoggerScope] | None = None,
+) -> _LoggerScope | None:
+    func = target.func
+    if isinstance(func, ast.Name):
+        if module_helpers is not None and func.id in module_helpers:
+            return module_helpers[func.id]
+        return None
+    if not isinstance(func, ast.Attribute):
+        return None
+    # `self.<name>(...)` — method accessor invocation.
+    if (
+        class_scope is not None
+        and isinstance(func.value, ast.Name)
+        and func.value.id in _SELF_OR_CLS
+        and func.attr in class_scope
+    ):
+        return class_scope[func.attr]
+    if func.attr != "bind":
+        return None
+    parent = _scope_for_emit_target(
+        func.value,
+        logger_scopes,
+        class_scope=class_scope,
+        module_helpers=module_helpers,
+    )
+    if parent is None:
+        return None
+    return _LoggerScope(
+        domain=parent.domain,
+        bound_attrs=parent.bound_attrs | _kwargs_as_attributes(target.keywords),
+    )
 
 
 _SELF_OR_CLS = frozenset({"self", "cls"})
@@ -390,12 +533,13 @@ def _self_cls_accessor_name(target: ast.expr) -> str | None:
     return None
 
 
-def _resolve_method_accessor(
+def _resolve_accessor(
     func_def: ast.FunctionDef | ast.AsyncFunctionDef,
     *,
     outer_scopes: dict[str, _LoggerScope],
+    module_helpers: dict[str, _LoggerScope] | None = None,
 ) -> _LoggerScope | None:
-    """Return a scope for a method that just returns a bound logger."""
+    """Return a scope for a function or method that just returns a bound logger."""
     body = list(func_def.body)
     # Allow a leading docstring.
     if (
@@ -410,7 +554,18 @@ def _resolve_method_accessor(
     stmt = body[0]
     if not isinstance(stmt, ast.Return) or stmt.value is None:
         return None
-    return _scope_for_emit_target(stmt.value, outer_scopes)
+    params = _param_names(func_def)
+    visible_scopes = {k: v for k, v in outer_scopes.items() if k not in params}
+    visible_helpers = (
+        {k: v for k, v in module_helpers.items() if k not in params}
+        if module_helpers is not None
+        else None
+    )
+    return _scope_for_emit_target(
+        stmt.value,
+        visible_scopes,
+        module_helpers=visible_helpers,
+    )
 
 
 def _describe_emit_target(target: ast.expr) -> str:
@@ -420,5 +575,7 @@ def _describe_emit_target(target: ast.expr) -> str:
         return f"{_describe_emit_target(target.value)}.{target.attr}"
     assert isinstance(target, ast.Call)
     func = target.func
+    if isinstance(func, ast.Name):
+        return f"{func.id}(...)"
     assert isinstance(func, ast.Attribute)
     return f"{_describe_emit_target(func.value)}.{func.attr}(...)"
