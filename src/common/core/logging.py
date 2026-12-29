@@ -189,9 +189,19 @@ class ApplicationLoggerFactory(structlog.stdlib.LoggerFactory):
 
     def __call__(self, *args: Any) -> logging.Logger:
         stdlib_logger = super().__call__(*args)
-        if self.log_level is not None and stdlib_logger.level == logging.NOTSET:
+        if self.log_level is not None and not _has_level(stdlib_logger):
             stdlib_logger.setLevel(self.log_level)
         return stdlib_logger
+
+
+def _has_level(stdlib_logger: logging.Logger) -> bool:
+    """Whether `stdlib_logger` or an ancestor other than root has a level."""
+    current: logging.Logger | None = stdlib_logger
+    while current is not None and current is not logging.root:
+        if current.level != logging.NOTSET:
+            return True
+        current = current.parent
+    return False
 
 
 def setup_structlog(

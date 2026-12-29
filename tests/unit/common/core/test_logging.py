@@ -330,15 +330,18 @@ def test_setup_logging__structlog_logger_with_level__keeps_level(
     logging.getLogger("quiet_domain").setLevel(logging.ERROR)
     setup_logging(log_level="INFO", log_format="generic")
     structured_logger = structlog.get_logger("quiet_domain")
+    child_structured_logger = structlog.get_logger("quiet_domain.child")
 
     # When
     structured_logger.info("quiet.info")
     structured_logger.error("quiet.error")
+    child_structured_logger.info("quiet.child.info")
 
     # Then
     output = capsys.readouterr().out
     assert "quiet.info" not in output
     assert "quiet.error" in output
+    assert "quiet.child.info" not in output
 
 
 def test_setup_logging__custom_config_file__structlog_logger_level_unset(
