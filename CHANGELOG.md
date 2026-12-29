@@ -2,6 +2,13 @@
 
 <a name="v1.5.2"></a>
 
+## [3.17.3](https://github.com/Flagsmith/flagsmith-common/compare/v3.17.2...v3.17.3) (2026-12-29)
+
+
+### Bug Fixes
+
+* **logging:** Routine replica and thread messages flood INFO logs ([#319](https://github.com/Flagsmith/flagsmith-common/issues/319)) ([8fbeb54](https://github.com/Flagsmith/flagsmith-common/commit/8fbeb54bf056d2eb72c11babe0c92bf5176943c3))
+
 ## [3.17.2](https://github.com/Flagsmith/flagsmith-common/compare/v3.17.1...v3.17.2) (2026-12-23)
 
 
